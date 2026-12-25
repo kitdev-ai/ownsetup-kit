@@ -23,7 +23,7 @@ Initialize your durable `~/ownsetup/` home directory and verify health:
 
 Running `ownsetup-helper init` idempotently scaffolds (and never overwrites existing customized files or secrets):
 
-- `~/ownsetup/bin/ownsetup-helper` — Single-file, zero-dependency Node CLI (`init`, `vault`, `doctor`).
+- `~/ownsetup/bin/ownsetup-helper` — Single-file, zero-dependency Node CLI (`init`, `vault`, `doctor`, `status`, `backup`, `restore`, `push`).
 - `~/ownsetup/stack.json` — Modular inventory of your installed outcomes, OSS services, BYOK APIs, and agent harnesses.
 - `~/ownsetup/targets.yaml` & `~/ownsetup/preferences.yaml` — Compute target config and shadow-mode approval preferences.
 - `~/ownsetup/.vault/.env` — Local-only credential store (`chmod 700` directory, `chmod 600` file, gitignored).

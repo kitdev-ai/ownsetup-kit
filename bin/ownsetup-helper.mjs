@@ -1,5 +1,13 @@
 #!/usr/bin/env node
 
+// src/backup.ts
+import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os2 from "node:os";
+import path2 from "node:path";
+import zlib from "node:zlib";
+
 // src/constants.ts
 import os from "node:os";
 import path from "node:path";
@@ -115,19 +123,922 @@ var KEY_HINTS = {
   }
 };
 
+// src/backup.ts
+var BackupValidationError = class extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "BackupValidationError";
+  }
+};
+var BACKUP_EXCLUDED_DIR_SEGMENTS = /* @__PURE__ */ new Set([
+  ".vault",
+  "node_modules",
+  ".cache",
+  "tmp",
+  ".tmp",
+  "__pycache__",
+  ".pytest_cache"
+]);
+var MAX_UNCOMPRESSED_TAR_BYTES = 256 * 1024 * 1024;
+var MAX_GNU_LONGNAME_BYTES = 4096;
+var MAX_INLINE_TAR_ARGS_BYTES = 128 * 1024;
+var ALLOWED_PAX_KEYS = /* @__PURE__ */ new Set([
+  "path",
+  "size",
+  "mtime",
+  "atime",
+  "ctime",
+  "uid",
+  "gid",
+  "uname",
+  "gname",
+  "hdrcharset"
+]);
+function normalizePosixRelative(rawPath) {
+  let cleaned = rawPath.replace(/\\/g, "/");
+  while (cleaned.startsWith("./")) {
+    cleaned = cleaned.slice(2);
+  }
+  while (cleaned.endsWith("/")) {
+    cleaned = cleaned.slice(0, -1);
+  }
+  return cleaned;
+}
+function isSecretPath(relPath) {
+  const normalized = normalizePosixRelative(relPath);
+  if (!normalized) return { isSecret: false };
+  const segments = normalized.split("/").filter(Boolean);
+  for (const seg of segments) {
+    const lower = seg.toLowerCase();
+    if (lower === ".vault") {
+      return { isSecret: true, reason: "vault-secret-dir" };
+    }
+    if (lower === ".env" || lower.startsWith(".env.")) {
+      return { isSecret: true, reason: "env-secret-file" };
+    }
+    if (lower.endsWith(".key") || lower.endsWith(".pem")) {
+      return { isSecret: true, reason: "private-key-material" };
+    }
+  }
+  return { isSecret: false };
+}
+function isExcludedBackupPath(relPath) {
+  const secretCheck = isSecretPath(relPath);
+  if (secretCheck.isSecret) {
+    return { excluded: true, reason: secretCheck.reason };
+  }
+  const normalized = normalizePosixRelative(relPath);
+  if (!normalized) return { excluded: false };
+  const segments = normalized.split("/").filter(Boolean);
+  for (const seg of segments) {
+    if (BACKUP_EXCLUDED_DIR_SEGMENTS.has(seg)) {
+      return { excluded: true, reason: "excluded-dir" };
+    }
+  }
+  const base = segments[segments.length - 1] ?? "";
+  const lower = base.toLowerCase();
+  if (lower.endsWith(".log") || lower.endsWith(".tmp") || lower.endsWith(".temp") || lower.endsWith(".bak") || lower.endsWith(".swp") || lower.endsWith(".swo") || lower.endsWith(".db-journal") || lower.endsWith(".db-wal") || lower.endsWith(".db-shm") || /^\.ownsetup-.*\.tmp\./i.test(base)) {
+    return { excluded: true, reason: "temp-or-log-cache" };
+  }
+  if (lower === ".ds_store" || lower === "thumbs.db") {
+    return { excluded: true, reason: "os-metadata" };
+  }
+  return { excluded: false };
+}
+function formatTimestampUtc(date = /* @__PURE__ */ new Date()) {
+  const pad = (n) => String(n).padStart(2, "0");
+  return [
+    date.getUTCFullYear(),
+    pad(date.getUTCMonth() + 1),
+    pad(date.getUTCDate()),
+    "-",
+    pad(date.getUTCHours()),
+    pad(date.getUTCMinutes()),
+    pad(date.getUTCSeconds())
+  ].join("");
+}
+function computeFileSha256(filePath) {
+  const hash = crypto.createHash("sha256");
+  hash.update(fs.readFileSync(filePath));
+  return hash.digest("hex");
+}
+function writeFileAtomicBytes(targetPath, content, mode) {
+  const dir = path2.dirname(targetPath);
+  const base = path2.basename(targetPath);
+  const tmpName = `.${base}.tmp.${process.pid}.${crypto.randomBytes(8).toString("hex")}`;
+  const tmpPath = path2.join(dir, tmpName);
+  const noFollowFlag = typeof fs.constants.O_NOFOLLOW === "number" ? fs.constants.O_NOFOLLOW : 0;
+  const openFlags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | noFollowFlag;
+  let fd;
+  try {
+    fd = fs.openSync(tmpPath, openFlags, mode);
+    if (typeof content === "string") {
+      fs.writeFileSync(fd, content, "utf8");
+    } else {
+      fs.writeFileSync(fd, content);
+    }
+    if (process.platform !== "win32") {
+      fs.fchmodSync(fd, mode);
+    }
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = void 0;
+    fs.renameSync(tmpPath, targetPath);
+  } catch (err) {
+    if (fd !== void 0) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+      }
+    }
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+    }
+    throw err;
+  }
+}
+function makePrivateTempDir(prefix) {
+  const dir = fs.mkdtempSync(path2.join(os2.tmpdir(), prefix));
+  if (process.platform !== "win32") {
+    fs.chmodSync(dir, 448);
+  }
+  return dir;
+}
+function normalizeTreePermissions(rootDir) {
+  if (process.platform === "win32") return;
+  let rootStat;
+  try {
+    rootStat = fs.lstatSync(rootDir);
+  } catch {
+    return;
+  }
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return;
+  try {
+    fs.chmodSync(rootDir, 448);
+  } catch {
+    return;
+  }
+  for (const entry of fs.readdirSync(rootDir, { withFileTypes: true })) {
+    const fullPath = path2.join(rootDir, entry.name);
+    let st;
+    try {
+      st = fs.lstatSync(fullPath);
+    } catch {
+      continue;
+    }
+    if (st.isSymbolicLink()) {
+      continue;
+    }
+    if (st.isDirectory()) {
+      normalizeTreePermissions(fullPath);
+    } else if (st.isFile()) {
+      const ownerExec = (st.mode & 73) !== 0 ? 64 : 0;
+      try {
+        fs.chmodSync(fullPath, 384 | ownerExec);
+      } catch {
+      }
+    }
+  }
+}
+function collectBackupEntries(rootDir, archivePath, checksumPath) {
+  const included = [];
+  const excluded = [];
+  const resolvedArchive = path2.resolve(archivePath);
+  const resolvedChecksum = path2.resolve(checksumPath);
+  function walk(currentDir, relPrefix) {
+    const entries = fs.readdirSync(currentDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      const fullPath = path2.join(currentDir, entry.name);
+      const relPosix = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      if (/[\0\r\n\\]/.test(entry.name)) {
+        excluded.push({ path: relPosix, reason: "unsafe-filename" });
+        continue;
+      }
+      const resolvedFull = path2.resolve(fullPath);
+      if (resolvedFull === resolvedArchive || resolvedFull === resolvedChecksum) {
+        excluded.push({ path: relPosix, reason: "backup-output" });
+        continue;
+      }
+      let st;
+      try {
+        st = fs.lstatSync(fullPath);
+      } catch {
+        excluded.push({ path: relPosix, reason: "unreadable" });
+        continue;
+      }
+      if (st.isSymbolicLink()) {
+        excluded.push({ path: relPosix, reason: "symlink" });
+        continue;
+      }
+      const excl = isExcludedBackupPath(relPosix);
+      if (excl.excluded) {
+        excluded.push({
+          path: st.isDirectory() ? `${relPosix}/` : relPosix,
+          reason: excl.reason ?? "excluded"
+        });
+        continue;
+      }
+      if (st.isDirectory()) {
+        walk(fullPath, relPosix);
+      } else if (st.isFile()) {
+        if (st.nlink > 1) {
+          excluded.push({ path: relPosix, reason: "hardlink" });
+          continue;
+        }
+        included.push(relPosix);
+      } else {
+        excluded.push({ path: relPosix, reason: "non-regular-entry" });
+      }
+    }
+  }
+  walk(rootDir, "");
+  return { included, excluded };
+}
+function isAllZeroBlock(buf, offset) {
+  for (let i = 0; i < 512; i++) {
+    if (buf[offset + i] !== 0) return false;
+  }
+  return true;
+}
+function readNullTerminatedUtf8(buf, start, length) {
+  const end = start + length;
+  let nulIdx = start;
+  while (nulIdx < end && buf[nulIdx] !== 0) {
+    nulIdx++;
+  }
+  return buf.subarray(start, nulIdx).toString("utf8");
+}
+function parseTarOctal(buf, start, length, fieldName) {
+  const slice = buf.subarray(start, start + length);
+  if (fieldName === "size" && (slice[0] & 128) !== 0) {
+    if (slice[0] === 255) {
+      throw new BackupValidationError("Refusing tar header with negative size");
+    }
+    let val = BigInt(slice[0] & 127);
+    for (let i = 1; i < slice.length; i++) {
+      val = val << 8n | BigInt(slice[i]);
+    }
+    if (val > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw new BackupValidationError("Refusing tar header with overflowing size");
+    }
+    return Number(val);
+  }
+  let raw = "";
+  for (let i = 0; i < slice.length; i++) {
+    const byte = slice[i];
+    if (byte === 0) break;
+    raw += String.fromCharCode(byte);
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return 0;
+  if (!/^[0-7]+$/.test(trimmed)) {
+    throw new BackupValidationError(
+      `Malformed octal ${fieldName} field in tar header: "${trimmed}"`
+    );
+  }
+  const parsed = parseInt(trimmed, 8);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+    throw new BackupValidationError(`Invalid ${fieldName} value in tar header`);
+  }
+  return parsed;
+}
+function verifyTarHeaderChecksum(block) {
+  const expected = parseTarOctal(block, 148, 8, "checksum");
+  let unsignedSum = 0;
+  for (let i = 0; i < 512; i++) {
+    unsignedSum += i >= 148 && i < 156 ? 32 : block[i];
+  }
+  if (unsignedSum !== expected) {
+    throw new BackupValidationError(
+      `Corrupt tar header checksum (expected ${expected}, computed ${unsignedSum})`
+    );
+  }
+}
+function isAllowedPaxKey(key) {
+  if (key === "linkpath" || /sparse/i.test(key)) {
+    return false;
+  }
+  if (ALLOWED_PAX_KEYS.has(key)) {
+    return true;
+  }
+  if (key.startsWith("LIBARCHIVE.xattr.") || key.startsWith("SCHILY.xattr.")) {
+    return true;
+  }
+  return false;
+}
+function parsePaxRecords(data) {
+  const records = /* @__PURE__ */ Object.create(null);
+  let pos = 0;
+  while (pos < data.length) {
+    const spaceIdx = data.indexOf(32, pos);
+    if (spaceIdx <= pos) {
+      throw new BackupValidationError(
+        "Malformed PAX extended header: missing record length delimiter"
+      );
+    }
+    const lenStr = data.subarray(pos, spaceIdx).toString("ascii");
+    if (!/^\d+$/.test(lenStr)) {
+      throw new BackupValidationError(
+        `Malformed PAX extended header record length: "${lenStr}"`
+      );
+    }
+    const recLen = Number(lenStr);
+    if (!Number.isSafeInteger(recLen) || recLen <= spaceIdx - pos + 1 || pos + recLen > data.length) {
+      throw new BackupValidationError(
+        `Invalid PAX extended header record length: ${recLen}`
+      );
+    }
+    if (data[pos + recLen - 1] !== 10) {
+      throw new BackupValidationError(
+        "Malformed PAX extended header: missing trailing newline"
+      );
+    }
+    const body = data.subarray(spaceIdx + 1, pos + recLen - 1).toString("utf8");
+    const eqIdx = body.indexOf("=");
+    if (eqIdx <= 0) {
+      throw new BackupValidationError(
+        'Malformed PAX extended header: missing "=" separator'
+      );
+    }
+    const key = body.slice(0, eqIdx);
+    const value = body.slice(eqIdx + 1);
+    if (!isAllowedPaxKey(key)) {
+      throw new BackupValidationError(
+        `Refusing PAX extended header with disallowed attribute "${key}"`
+      );
+    }
+    records[key] = value;
+    pos += recLen;
+  }
+  return records;
+}
+function inspectAndValidateArchive(archivePath, targetDir, forbidAllExcluded = false) {
+  let tarBuf;
+  try {
+    const compressed = fs.readFileSync(archivePath);
+    tarBuf = zlib.gunzipSync(compressed, {
+      maxOutputLength: MAX_UNCOMPRESSED_TAR_BYTES
+    });
+  } catch (err) {
+    throw new BackupValidationError(
+      `Failed to decompress gzip archive "${archivePath}": ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+  if (tarBuf.length < 512 || tarBuf.length % 512 !== 0) {
+    throw new BackupValidationError(
+      `Malformed tar archive "${archivePath}": uncompressed size (${tarBuf.length}) is not a valid 512-byte tar stream`
+    );
+  }
+  const resolvedTarget = path2.resolve(targetDir);
+  const entries = [];
+  const fileEntries = [];
+  const items = [];
+  let offset = 0;
+  let paxNextPath;
+  let paxNextSize;
+  let hasPendingPax = false;
+  let pendingLongName;
+  while (offset + 512 <= tarBuf.length) {
+    if (isAllZeroBlock(tarBuf, offset)) {
+      if (hasPendingPax || pendingLongName !== void 0) {
+        throw new BackupValidationError(
+          "Malformed archive: dangling PAX or GNU LongName header with no target entry"
+        );
+      }
+      for (let tail = offset + 512; tail < tarBuf.length; tail += 512) {
+        if (!isAllZeroBlock(tarBuf, tail)) {
+          throw new BackupValidationError(
+            "Malformed archive: unexpected non-zero data after tar EOF marker"
+          );
+        }
+      }
+      break;
+    }
+    const block = tarBuf.subarray(offset, offset + 512);
+    verifyTarHeaderChecksum(block);
+    const headerName = readNullTerminatedUtf8(block, 0, 100);
+    const headerMode = parseTarOctal(block, 100, 8, "mode");
+    const headerSize = parseTarOctal(block, 124, 12, "size");
+    const typeByte = block[156];
+    const typeflag = String.fromCharCode(typeByte);
+    const linkname = readNullTerminatedUtf8(block, 157, 100);
+    const magic = block.subarray(257, 263).toString("ascii");
+    const prefix = magic === "ustar\0" ? readNullTerminatedUtf8(block, 345, 155) : "";
+    const effectiveSize = typeflag !== "x" && typeflag !== "L" && paxNextSize !== void 0 ? paxNextSize : headerSize;
+    const paddedDataBytes = Math.ceil(effectiveSize / 512) * 512;
+    if (offset + 512 + paddedDataBytes > tarBuf.length) {
+      throw new BackupValidationError(
+        `Truncated tar archive "${archivePath}": entry payload exceeds archive bounds`
+      );
+    }
+    const dataSlice = tarBuf.subarray(offset + 512, offset + 512 + effectiveSize);
+    offset += 512 + paddedDataBytes;
+    if (typeflag === "g") {
+      throw new BackupValidationError(
+        `Refusing PAX global header (typeflag "g") in "${archivePath}"`
+      );
+    }
+    if (typeflag === "x") {
+      if (hasPendingPax || pendingLongName !== void 0) {
+        throw new BackupValidationError(
+          "Malformed archive: chained or mixed PAX/GNU LongName extended headers are forbidden"
+        );
+      }
+      const records = parsePaxRecords(dataSlice);
+      if (Object.hasOwn(records, "path")) {
+        paxNextPath = records.path;
+      }
+      if (Object.hasOwn(records, "size")) {
+        const rawPaxSize = records.size;
+        if (!/^\d+$/.test(rawPaxSize)) {
+          throw new BackupValidationError(
+            `Invalid PAX size attribute: "${rawPaxSize}"`
+          );
+        }
+        const parsedPaxSize = Number(rawPaxSize);
+        if (!Number.isSafeInteger(parsedPaxSize) || parsedPaxSize < 0) {
+          throw new BackupValidationError("Overflowing PAX size attribute");
+        }
+        paxNextSize = parsedPaxSize;
+      }
+      hasPendingPax = true;
+      continue;
+    }
+    if (typeflag === "L") {
+      if (pendingLongName !== void 0 || hasPendingPax) {
+        throw new BackupValidationError(
+          "Malformed archive: chained or mixed GNU LongName/PAX extended headers are forbidden"
+        );
+      }
+      if (effectiveSize === 0 || effectiveSize > MAX_GNU_LONGNAME_BYTES) {
+        throw new BackupValidationError(
+          `Refusing invalid GNU LongName length (${effectiveSize} bytes; max ${MAX_GNU_LONGNAME_BYTES})`
+        );
+      }
+      let endIdx = dataSlice.length;
+      while (endIdx > 0 && dataSlice[endIdx - 1] === 0) {
+        endIdx--;
+      }
+      const longName = dataSlice.subarray(0, endIdx).toString("utf8");
+      if (longName.length === 0) {
+        throw new BackupValidationError("Refusing empty GNU LongName header");
+      }
+      pendingLongName = longName;
+      continue;
+    }
+    const overridePath = paxNextPath ?? pendingLongName;
+    paxNextPath = void 0;
+    paxNextSize = void 0;
+    hasPendingPax = false;
+    pendingLongName = void 0;
+    const isRegularFile2 = typeflag === "0" || typeByte === 0;
+    const isDirectory = typeflag === "5";
+    if (!isRegularFile2 && !isDirectory) {
+      throw new BackupValidationError(
+        `Refusing unsafe archive entry typeflag "${typeflag}" (code ${typeByte}) in "${archivePath}" (symlinks, hardlinks, devices, FIFOs, LongLinks, and non-standard entries are blocked)`
+      );
+    }
+    if (linkname.length > 0) {
+      throw new BackupValidationError(
+        `Refusing archive entry with non-empty linkname "${linkname}"`
+      );
+    }
+    const rawEntry = overridePath !== void 0 ? overridePath : prefix.length > 0 ? `${prefix}/${headerName}` : headerName;
+    if (rawEntry.length === 0) {
+      throw new BackupValidationError("Refusing archive entry with empty path");
+    }
+    if (rawEntry.includes("\0")) {
+      throw new BackupValidationError("Refusing archive entry containing NUL byte");
+    }
+    if (rawEntry.includes("\\")) {
+      throw new BackupValidationError(
+        `Refusing unsafe archive path with backslash: "${rawEntry}"`
+      );
+    }
+    if (rawEntry.startsWith("/") || /^[A-Za-z]:/.test(rawEntry)) {
+      throw new BackupValidationError(
+        `Refusing absolute archive path: "${rawEntry}"`
+      );
+    }
+    const rawSegments = rawEntry.split("/");
+    if (rawSegments.some((seg) => seg === "..")) {
+      throw new BackupValidationError(
+        `Refusing path traversal archive entry: "${rawEntry}"`
+      );
+    }
+    const normalized = normalizePosixRelative(rawEntry);
+    if (!normalized || normalized === ".") {
+      continue;
+    }
+    const resolvedDest = path2.resolve(resolvedTarget, normalized);
+    if (resolvedDest !== resolvedTarget && !resolvedDest.startsWith(resolvedTarget + path2.sep)) {
+      throw new BackupValidationError(
+        `Refusing archive entry escaping target directory: "${rawEntry}"`
+      );
+    }
+    const secretCheck = isSecretPath(normalized);
+    if (secretCheck.isSecret) {
+      throw new BackupValidationError(
+        `Refusing archive containing secret path "${normalized}" (${secretCheck.reason})`
+      );
+    }
+    if (forbidAllExcluded) {
+      const excl = isExcludedBackupPath(normalized);
+      if (excl.excluded) {
+        throw new BackupValidationError(
+          `Archive integrity check failed: excluded path "${normalized}" was present (${excl.reason})`
+        );
+      }
+    }
+    entries.push(normalized);
+    if (isRegularFile2) {
+      fileEntries.push(normalized);
+      items.push({
+        kind: "file",
+        path: normalized,
+        mode: headerMode,
+        data: dataSlice
+      });
+    } else {
+      items.push({
+        kind: "dir",
+        path: normalized,
+        mode: headerMode,
+        data: Buffer.alloc(0)
+      });
+    }
+  }
+  if (hasPendingPax || pendingLongName !== void 0) {
+    throw new BackupValidationError(
+      "Malformed archive: truncated archive with dangling PAX or GNU LongName header"
+    );
+  }
+  return { entries, fileEntries, items };
+}
+function verifyChecksumSidecar(originalArchivePath, privateArchiveCopyPath) {
+  const checksumPath = `${originalArchivePath}.sha256`;
+  if (!fs.existsSync(checksumPath)) {
+    return { checksumVerified: false, checksumPath: null };
+  }
+  const stat = fs.lstatSync(checksumPath);
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    throw new BackupValidationError(
+      `Refusing non-regular SHA-256 sidecar file: ${checksumPath}`
+    );
+  }
+  const raw = fs.readFileSync(checksumPath, "utf8").trim();
+  const firstLine = raw.split(/\r?\n/).find((l) => l.trim().length > 0) ?? "";
+  const match = firstLine.match(/^([0-9a-f]{64})(?:\s+\*?(.+))?$/i);
+  if (!match) {
+    throw new BackupValidationError(
+      `Malformed SHA-256 checksum sidecar: ${checksumPath}`
+    );
+  }
+  const sidecarFilename = match[2]?.trim();
+  if (sidecarFilename) {
+    const cleanedSidecarName = sidecarFilename.replace(/^\.\//, "");
+    const expectedBasename = path2.basename(originalArchivePath);
+    if (cleanedSidecarName.includes("/") || cleanedSidecarName.includes("\\") || cleanedSidecarName !== expectedBasename) {
+      throw new BackupValidationError(
+        `SHA-256 sidecar filename mismatch: expected "${expectedBasename}", got "${sidecarFilename}"`
+      );
+    }
+  }
+  const expectedHex = match[1].toLowerCase();
+  const actualHex = computeFileSha256(privateArchiveCopyPath).toLowerCase();
+  const expectedBuf = Buffer.from(expectedHex, "hex");
+  const actualBuf = Buffer.from(actualHex, "hex");
+  if (expectedBuf.length !== actualBuf.length || !crypto.timingSafeEqual(expectedBuf, actualBuf)) {
+    throw new BackupValidationError(
+      `SHA-256 checksum mismatch for "${originalArchivePath}" (expected ${expectedHex}, got ${actualHex})`
+    );
+  }
+  return { checksumVerified: true, checksumPath };
+}
+function assertNoSymlinkAncestors(rootDir, relFilePath) {
+  const segments = relFilePath.split("/").filter(Boolean);
+  let cursor = path2.resolve(rootDir);
+  for (let i = 0; i < segments.length; i++) {
+    cursor = path2.join(cursor, segments[i]);
+    try {
+      const st = fs.lstatSync(cursor);
+      if (st.isSymbolicLink()) {
+        throw new BackupValidationError(
+          `Refusing to restore through symbolic link at "${cursor}"`
+        );
+      }
+    } catch (err) {
+      if (err instanceof BackupValidationError) throw err;
+      const code = err.code;
+      if (code === "ENOENT") {
+        break;
+      }
+      throw err;
+    }
+  }
+}
+function runBackup(options = {}) {
+  const dir = resolveOwnSetupDir(options.dir);
+  const dryRun = options.dryRun === true;
+  let dirStat;
+  try {
+    dirStat = fs.lstatSync(dir);
+  } catch {
+    throw new BackupValidationError(
+      `OwnSetup directory does not exist: ${dir} (run \`ownsetup-helper init\` first)`
+    );
+  }
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    throw new BackupValidationError(
+      `OwnSetup directory must be a real directory (not a symlink): ${dir}`
+    );
+  }
+  const archivePath = options.out && options.out.trim().length > 0 ? expandHomeDir(options.out.trim()) : path2.resolve(process.cwd(), `ownsetup-backup-${formatTimestampUtc()}.tar.gz`);
+  const checksumPath = `${archivePath}.sha256`;
+  const { included, excluded } = collectBackupEntries(dir, archivePath, checksumPath);
+  if (included.length === 0) {
+    throw new BackupValidationError(
+      `No portable files found to back up in ${dir} (all entries were excluded or directory is empty)`
+    );
+  }
+  if (dryRun) {
+    return {
+      dir,
+      archivePath,
+      checksumPath,
+      dryRun: true,
+      included,
+      excluded,
+      sha256: null,
+      sizeBytes: null
+    };
+  }
+  fs.mkdirSync(path2.dirname(archivePath), { recursive: true, mode: 493 });
+  const privateTmpDir = makePrivateTempDir("ownsetup-backup-");
+  const tmpArchivePath = path2.join(
+    path2.dirname(archivePath),
+    `.${path2.basename(archivePath)}.tmp.${process.pid}.${crypto.randomBytes(6).toString("hex")}`
+  );
+  try {
+    const prefixedArgs = included.map((rel) => `./${rel}`);
+    const totalArgBytes = prefixedArgs.reduce((acc, s) => acc + Buffer.byteLength(s) + 1, 0);
+    if (totalArgBytes <= MAX_INLINE_TAR_ARGS_BYTES) {
+      execFileSync("tar", ["-czf", tmpArchivePath, "-C", dir, "--", ...prefixedArgs], {
+        stdio: ["ignore", "pipe", "pipe"]
+      });
+    } else {
+      const stageDir = path2.join(privateTmpDir, "stage");
+      fs.mkdirSync(stageDir, { recursive: true, mode: 448 });
+      for (const rel of included) {
+        const srcFull = path2.join(dir, rel);
+        const dstFull = path2.join(stageDir, rel);
+        fs.mkdirSync(path2.dirname(dstFull), { recursive: true, mode: 493 });
+        fs.copyFileSync(srcFull, dstFull);
+      }
+      execFileSync("tar", ["-czf", tmpArchivePath, "-C", stageDir, "."], {
+        stdio: ["ignore", "pipe", "pipe"]
+      });
+    }
+    const inspected = inspectAndValidateArchive(tmpArchivePath, dir, true);
+    const allowedSet = new Set(included);
+    const actualFiles = [...inspected.fileEntries].sort();
+    const expectedFiles = [...included].sort();
+    for (const entry of inspected.entries) {
+      if (isSecretPath(entry).isSecret) {
+        throw new BackupValidationError(
+          `Archive integrity check failed: secret entry "${entry}" found in archive`
+        );
+      }
+    }
+    if (actualFiles.length !== expectedFiles.length || actualFiles.some((f, idx) => f !== expectedFiles[idx] || !allowedSet.has(f))) {
+      throw new BackupValidationError(
+        `Archive integrity check failed: produced file set does not match allowlist`
+      );
+    }
+    const sha256 = computeFileSha256(tmpArchivePath);
+    const sizeBytes = fs.statSync(tmpArchivePath).size;
+    fs.renameSync(tmpArchivePath, archivePath);
+    writeFileAtomicBytes(
+      checksumPath,
+      `${sha256}  ${path2.basename(archivePath)}
+`,
+      420
+    );
+    return {
+      dir,
+      archivePath,
+      checksumPath,
+      dryRun: false,
+      included,
+      excluded,
+      sha256,
+      sizeBytes
+    };
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpArchivePath)) fs.unlinkSync(tmpArchivePath);
+    } catch {
+    }
+    throw err;
+  } finally {
+    normalizeTreePermissions(privateTmpDir);
+    fs.rmSync(privateTmpDir, { recursive: true, force: true });
+  }
+}
+function runRestore(options) {
+  if (!options.archive || options.archive.trim().length === 0) {
+    throw new BackupValidationError("Archive path is required for restore");
+  }
+  const archivePath = expandHomeDir(options.archive.trim());
+  if (!fs.existsSync(archivePath) || !fs.statSync(archivePath).isFile()) {
+    throw new BackupValidationError(`Backup archive not found: ${archivePath}`);
+  }
+  const targetDir = resolveOwnSetupDir(options.target);
+  const dryRun = options.dryRun === true;
+  const privateTmpDir = makePrivateTempDir("ownsetup-restore-");
+  const privateArchivePath = path2.join(privateTmpDir, "archive.tar.gz");
+  try {
+    fs.copyFileSync(archivePath, privateArchivePath);
+    if (process.platform !== "win32") {
+      fs.chmodSync(privateArchivePath, 384);
+    }
+    const { checksumVerified, checksumPath } = verifyChecksumSidecar(
+      archivePath,
+      privateArchivePath
+    );
+    const { entries, items } = inspectAndValidateArchive(
+      privateArchivePath,
+      targetDir,
+      false
+    );
+    if (entries.length === 0) {
+      throw new BackupValidationError(
+        `Backup archive contains no restorable entries: ${archivePath}`
+      );
+    }
+    if (dryRun) {
+      return {
+        archivePath,
+        targetDir,
+        dryRun: true,
+        checksumVerified,
+        checksumPath,
+        entries,
+        restoredFiles: []
+      };
+    }
+    fs.mkdirSync(targetDir, { recursive: true, mode: 493 });
+    const targetStat = fs.lstatSync(targetDir);
+    if (targetStat.isSymbolicLink() || !targetStat.isDirectory()) {
+      throw new BackupValidationError(
+        `Restore target must be a real directory (not a symlink): ${targetDir}`
+      );
+    }
+    const tmpStageDir = path2.join(privateTmpDir, "staged");
+    fs.mkdirSync(tmpStageDir, { recursive: true, mode: 448 });
+    const resolvedStage = path2.resolve(tmpStageDir);
+    for (const item of items) {
+      const stagedFull = path2.resolve(resolvedStage, item.path);
+      if (stagedFull !== resolvedStage && !stagedFull.startsWith(resolvedStage + path2.sep)) {
+        throw new BackupValidationError(
+          `Refusing path escaping staging directory: "${item.path}"`
+        );
+      }
+      assertNoSymlinkAncestors(resolvedStage, item.path);
+      if (item.kind === "dir") {
+        fs.mkdirSync(stagedFull, { recursive: true, mode: 448 });
+      } else {
+        fs.mkdirSync(path2.dirname(stagedFull), { recursive: true, mode: 448 });
+        const stagedMode = (item.mode & 73) !== 0 ? 448 : 384;
+        writeFileAtomicBytes(stagedFull, item.data, stagedMode);
+      }
+    }
+    const restoredFiles = [];
+    const copyWalk = (srcCurrent, relPrefix) => {
+      const dirEntries = fs.readdirSync(srcCurrent, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+      for (const entry of dirEntries) {
+        const srcFull = path2.join(srcCurrent, entry.name);
+        const relPosix = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+        const srcStat = fs.lstatSync(srcFull);
+        if (srcStat.isSymbolicLink()) {
+          throw new BackupValidationError(
+            `Refusing symbolic link in staged restore tree: "${relPosix}"`
+          );
+        }
+        const secretCheck = isSecretPath(relPosix);
+        if (secretCheck.isSecret) {
+          throw new BackupValidationError(
+            `Refusing to restore secret path "${relPosix}" (${secretCheck.reason})`
+          );
+        }
+        const destFull = path2.resolve(targetDir, relPosix);
+        const resolvedTarget = path2.resolve(targetDir);
+        if (destFull !== resolvedTarget && !destFull.startsWith(resolvedTarget + path2.sep)) {
+          throw new BackupValidationError(
+            `Refusing path escaping target directory: "${relPosix}"`
+          );
+        }
+        assertNoSymlinkAncestors(targetDir, relPosix);
+        if (srcStat.isDirectory()) {
+          fs.mkdirSync(destFull, { recursive: true, mode: 493 });
+          copyWalk(srcFull, relPosix);
+        } else if (srcStat.isFile()) {
+          fs.mkdirSync(path2.dirname(destFull), { recursive: true, mode: 493 });
+          const safeMode = (srcStat.mode & 73) !== 0 ? 493 : 420;
+          const bytes = fs.readFileSync(srcFull);
+          writeFileAtomicBytes(destFull, bytes, safeMode);
+          restoredFiles.push(relPosix);
+        } else {
+          throw new BackupValidationError(
+            `Refusing non-regular file in staged restore tree: "${relPosix}"`
+          );
+        }
+      }
+    };
+    copyWalk(tmpStageDir, "");
+    return {
+      archivePath,
+      targetDir,
+      dryRun: false,
+      checksumVerified,
+      checksumPath,
+      entries,
+      restoredFiles
+    };
+  } finally {
+    normalizeTreePermissions(privateTmpDir);
+    fs.rmSync(privateTmpDir, { recursive: true, force: true });
+  }
+}
+function formatBackupSummary(result) {
+  const lines = [
+    result.dryRun ? `OwnSetup Backup (DRY RUN) \u2014 ${result.dir}` : `OwnSetup Backup \u2014 ${result.dir}`,
+    "\u2500".repeat(72),
+    `Archive:   ${result.archivePath}`,
+    `Checksum:  ${result.checksumPath}${result.sha256 ? ` (sha256: ${result.sha256})` : " (not written in dry-run)"}`,
+    `Included:  ${result.included.length} file(s)`,
+    `Excluded:  ${result.excluded.length} item(s) (secrets, .vault/, .env*, keys, node_modules, caches)`
+  ];
+  if (result.sizeBytes !== null) {
+    lines.push(`Size:      ${result.sizeBytes} bytes`);
+  }
+  if (result.dryRun) {
+    lines.push("");
+    lines.push("Files that would be archived:");
+    for (const file of result.included) {
+      lines.push(`  + ${file}`);
+    }
+    if (result.excluded.length > 0) {
+      lines.push("Excluded items:");
+      for (const item of result.excluded) {
+        lines.push(`  - ${item.path} (${item.reason})`);
+      }
+    }
+  }
+  lines.push("\u2500".repeat(72));
+  lines.push(
+    result.dryRun ? "Dry-run complete. Re-run without --dry-run to write the archive." : "Backup complete. Secrets (.vault/, .env*, *.key, *.pem) were strictly excluded."
+  );
+  return lines.join("\n");
+}
+function formatRestoreSummary(result) {
+  const lines = [
+    result.dryRun ? `OwnSetup Restore (DRY RUN) \u2014 ${result.targetDir}` : `OwnSetup Restore \u2014 ${result.targetDir}`,
+    "\u2500".repeat(72),
+    `Archive:   ${result.archivePath}`,
+    `Checksum:  ${result.checksumVerified ? `verified (${result.checksumPath})` : "no .sha256 sidecar found (archive structure verified)"}`,
+    `Entries:   ${result.entries.length} validated entry/entries`
+  ];
+  if (result.dryRun) {
+    lines.push("");
+    lines.push("Entries that would be restored:");
+    for (const entry of result.entries) {
+      lines.push(`  + ${entry}`);
+    }
+  } else {
+    lines.push(`Restored:  ${result.restoredFiles.length} file(s)`);
+  }
+  lines.push("\u2500".repeat(72));
+  lines.push(
+    result.dryRun ? "Dry-run complete. Re-run without --dry-run to restore files." : "Restore complete. Populate secrets locally with `ownsetup-helper vault` and run `ownsetup-helper doctor`."
+  );
+  return lines.join("\n");
+}
+
 // src/doctor.ts
-import fs3 from "node:fs";
-import path4 from "node:path";
+import fs4 from "node:fs";
+import path5 from "node:path";
 
 // src/vault.ts
-import crypto from "node:crypto";
-import fs2 from "node:fs";
+import crypto2 from "node:crypto";
+import fs3 from "node:fs";
 import http from "node:http";
-import path3 from "node:path";
+import path4 from "node:path";
 
 // src/init.ts
-import fs from "node:fs";
-import path2 from "node:path";
+import fs2 from "node:fs";
+import path3 from "node:path";
 
 // src/templates.ts
 var DASHBOARD_SERVER_TEMPLATE = `#!/usr/bin/env node
@@ -641,8 +1552,8 @@ var DEFAULT_VAULT_ENV = `# OwnSetup Local Credential Vault (chmod 600)
 # Managed via \`ownsetup-helper vault\`. Never commit or paste values into LLM chat.
 `;
 function ensureGitignore(dir, created, preserved) {
-  const gitignorePath = path2.join(dir, ".gitignore");
-  if (!fs.existsSync(gitignorePath)) {
+  const gitignorePath = path3.join(dir, ".gitignore");
+  if (!fs2.existsSync(gitignorePath)) {
     const content = [
       "# OwnSetup secrets & runtime state",
       ...REQUIRED_GITIGNORE_RULES,
@@ -652,11 +1563,11 @@ function ensureGitignore(dir, created, preserved) {
       "node_modules/",
       ""
     ].join("\n");
-    fs.writeFileSync(gitignorePath, content, { mode: 420 });
+    fs2.writeFileSync(gitignorePath, content, { mode: 420 });
     created.push(".gitignore");
     return;
   }
-  const existing = fs.readFileSync(gitignorePath, "utf8");
+  const existing = fs2.readFileSync(gitignorePath, "utf8");
   const existingLines = new Set(
     existing.split(/\r?\n/).map((line) => line.trim())
   );
@@ -665,7 +1576,7 @@ function ensureGitignore(dir, created, preserved) {
   );
   if (missing.length > 0) {
     const prefix = existing.endsWith("\n") || existing.length === 0 ? "" : "\n";
-    fs.appendFileSync(
+    fs2.appendFileSync(
       gitignorePath,
       `${prefix}# Added by ownsetup-helper init
 ${missing.join("\n")}
@@ -676,21 +1587,21 @@ ${missing.join("\n")}
   preserved.push(".gitignore");
 }
 function writeIfMissing(rootDir, relPath, content, mode, created, preserved, enforceModeOnExisting = false) {
-  const fullPath = path2.join(rootDir, relPath);
-  if (fs.existsSync(fullPath)) {
+  const fullPath = path3.join(rootDir, relPath);
+  if (fs2.existsSync(fullPath)) {
     if (enforceModeOnExisting && process.platform !== "win32") {
-      const stat = fs.lstatSync(fullPath);
+      const stat = fs2.lstatSync(fullPath);
       if (!stat.isSymbolicLink()) {
-        fs.chmodSync(fullPath, mode);
+        fs2.chmodSync(fullPath, mode);
       }
     }
     preserved.push(relPath);
     return;
   }
-  fs.mkdirSync(path2.dirname(fullPath), { recursive: true, mode: 493 });
-  fs.writeFileSync(fullPath, content, { mode });
+  fs2.mkdirSync(path3.dirname(fullPath), { recursive: true, mode: 493 });
+  fs2.writeFileSync(fullPath, content, { mode });
   if (process.platform !== "win32") {
-    fs.chmodSync(fullPath, mode);
+    fs2.chmodSync(fullPath, mode);
   }
   created.push(relPath);
 }
@@ -698,26 +1609,26 @@ function runInit(options = {}) {
   const dir = resolveOwnSetupDir(options.dir);
   const created = [];
   const preserved = [];
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true, mode: 493 });
+  if (!fs2.existsSync(dir)) {
+    fs2.mkdirSync(dir, { recursive: true, mode: 493 });
     created.push(".");
   } else {
     preserved.push(".");
   }
   for (const subdir of REQUIRED_SUBDIRS) {
-    const fullPath = path2.join(dir, subdir);
+    const fullPath = path3.join(dir, subdir);
     const isVault = subdir === ".vault";
-    if (!fs.existsSync(fullPath)) {
-      fs.mkdirSync(fullPath, { recursive: true, mode: isVault ? 448 : 493 });
+    if (!fs2.existsSync(fullPath)) {
+      fs2.mkdirSync(fullPath, { recursive: true, mode: isVault ? 448 : 493 });
       if (isVault && process.platform !== "win32") {
-        fs.chmodSync(fullPath, 448);
+        fs2.chmodSync(fullPath, 448);
       }
       created.push(`${subdir}/`);
     } else {
       if (isVault && process.platform !== "win32") {
-        const stat = fs.lstatSync(fullPath);
+        const stat = fs2.lstatSync(fullPath);
         if (!stat.isSymbolicLink()) {
-          fs.chmodSync(fullPath, 448);
+          fs2.chmodSync(fullPath, 448);
         }
       }
       preserved.push(`${subdir}/`);
@@ -736,7 +1647,7 @@ function runInit(options = {}) {
   );
   writeIfMissing(
     dir,
-    path2.join(".vault", ".env"),
+    path3.join(".vault", ".env"),
     DEFAULT_VAULT_ENV,
     384,
     created,
@@ -745,7 +1656,7 @@ function runInit(options = {}) {
   );
   writeIfMissing(
     dir,
-    path2.join("dashboard", "server.mjs"),
+    path3.join("dashboard", "server.mjs"),
     DASHBOARD_SERVER_TEMPLATE,
     493,
     created,
@@ -753,7 +1664,7 @@ function runInit(options = {}) {
   );
   writeIfMissing(
     dir,
-    path2.join("workflows", "_lib", "checkpoint.mjs"),
+    path3.join("workflows", "_lib", "checkpoint.mjs"),
     WORKFLOW_CHECKPOINT_TEMPLATE,
     420,
     created,
@@ -847,14 +1758,14 @@ function serializeEnvFile(entries) {
 }
 function getVaultEnvPath(dir) {
   const root = resolveOwnSetupDir(dir);
-  return path3.join(root, ".vault", ".env");
+  return path4.join(root, ".vault", ".env");
 }
 function readVaultEntriesInternal(dir) {
   const envPath = getVaultEnvPath(dir);
-  if (!fs2.existsSync(envPath)) {
+  if (!fs3.existsSync(envPath)) {
     return /* @__PURE__ */ Object.create(null);
   }
-  const content = fs2.readFileSync(envPath, "utf8");
+  const content = fs3.readFileSync(envPath, "utf8");
   return parseEnvFile(content);
 }
 function getVaultStatus(dir, need) {
@@ -875,38 +1786,38 @@ function getVaultStatus(dir, need) {
   return status;
 }
 function writeFileAtomic(targetPath, content, mode) {
-  const dir = path3.dirname(targetPath);
-  const base = path3.basename(targetPath);
-  const tmpName = `.${base}.tmp.${process.pid}.${crypto.randomBytes(8).toString("hex")}`;
-  const tmpPath = path3.join(dir, tmpName);
+  const dir = path4.dirname(targetPath);
+  const base = path4.basename(targetPath);
+  const tmpName = `.${base}.tmp.${process.pid}.${crypto2.randomBytes(8).toString("hex")}`;
+  const tmpPath = path4.join(dir, tmpName);
   let fd;
   try {
-    fd = fs2.openSync(
+    fd = fs3.openSync(
       tmpPath,
-      fs2.constants.O_WRONLY | fs2.constants.O_CREAT | fs2.constants.O_EXCL,
+      fs3.constants.O_WRONLY | fs3.constants.O_CREAT | fs3.constants.O_EXCL,
       mode
     );
-    fs2.writeFileSync(fd, content, "utf8");
+    fs3.writeFileSync(fd, content, "utf8");
     if (process.platform !== "win32") {
-      fs2.fchmodSync(fd, mode);
+      fs3.fchmodSync(fd, mode);
     }
-    fs2.fsyncSync(fd);
-    fs2.closeSync(fd);
+    fs3.fsyncSync(fd);
+    fs3.closeSync(fd);
     fd = void 0;
     if (process.platform !== "win32") {
-      fs2.chmodSync(tmpPath, mode);
+      fs3.chmodSync(tmpPath, mode);
     }
-    fs2.renameSync(tmpPath, targetPath);
+    fs3.renameSync(tmpPath, targetPath);
   } catch (err) {
     if (fd !== void 0) {
       try {
-        fs2.closeSync(fd);
+        fs3.closeSync(fd);
       } catch {
       }
     }
     try {
-      if (fs2.existsSync(tmpPath)) {
-        fs2.unlinkSync(tmpPath);
+      if (fs3.existsSync(tmpPath)) {
+        fs3.unlinkSync(tmpPath);
       }
     } catch {
     }
@@ -915,13 +1826,13 @@ function writeFileAtomic(targetPath, content, mode) {
 }
 function writeVaultKeys(dir, updates) {
   const root = resolveOwnSetupDir(dir);
-  const vaultDir = path3.join(root, ".vault");
-  const envPath = path3.join(vaultDir, ".env");
-  if (!fs2.existsSync(vaultDir)) {
+  const vaultDir = path4.join(root, ".vault");
+  const envPath = path4.join(vaultDir, ".env");
+  if (!fs3.existsSync(vaultDir)) {
     runInit({ dir: root });
   }
   if (process.platform !== "win32") {
-    fs2.chmodSync(vaultDir, 448);
+    fs3.chmodSync(vaultDir, 448);
   }
   const existing = readVaultEntriesInternal(root);
   const updatedKeys = [];
@@ -1042,7 +1953,7 @@ function renderVaultHtml(params) {
     <div class="eyebrow">127.0.0.1 LOCAL VAULT \xB7 ZERO-LEAK MODE</div>
     <h1>OwnSetup Credential Vault</h1>
     <p class="sub">
-      Keys are written directly to <span class="path">${escapeHtml(path3.join(dir, ".vault", ".env"))}</span> with <code>0600</code> permissions.
+      Keys are written directly to <span class="path">${escapeHtml(path4.join(dir, ".vault", ".env"))}</span> with <code>0600</code> permissions.
       They never enter your AI agent chat or leave this machine.
     </p>
     ${bannerHtml}
@@ -1128,7 +2039,7 @@ function verifyCsrfToken(submitted, expected) {
   if (submittedBuf.length !== expectedBuf.length) {
     return false;
   }
-  return crypto.timingSafeEqual(submittedBuf, expectedBuf);
+  return crypto2.timingSafeEqual(submittedBuf, expectedBuf);
 }
 async function startVaultServer(options) {
   const dir = resolveOwnSetupDir(options.dir);
@@ -1147,7 +2058,7 @@ async function startVaultServer(options) {
   if (!Number.isInteger(requestedPort) || requestedPort < 0 || requestedPort > 65535) {
     throw new VaultValidationError("Port must be an integer between 0 and 65535");
   }
-  const csrfToken = crypto.randomBytes(16).toString("hex");
+  const csrfToken = crypto2.randomBytes(16).toString("hex");
   let writeQueue = Promise.resolve();
   function enqueueWrite(fn) {
     const next = writeQueue.then(fn, fn);
@@ -1343,7 +2254,7 @@ async function startVaultServer(options) {
 // src/doctor.ts
 function safeLstat(targetPath) {
   try {
-    return fs3.lstatSync(targetPath);
+    return fs4.lstatSync(targetPath);
   } catch {
     return null;
   }
@@ -1419,7 +2330,7 @@ async function runDoctor(options = {}) {
     detail: rootExists ? dir : `Missing or invalid directory: ${dir} (run \`ownsetup-helper init\`)`
   });
   const missingSubdirs = REQUIRED_SUBDIRS.filter((sub) => {
-    const stat = safeLstat(path4.join(dir, sub));
+    const stat = safeLstat(path5.join(dir, sub));
     return !stat || !stat.isDirectory();
   });
   checks.push({
@@ -1428,7 +2339,7 @@ async function runDoctor(options = {}) {
     status: missingSubdirs.length === 0 ? "PASS" : "FAIL",
     detail: missingSubdirs.length === 0 ? REQUIRED_SUBDIRS.join(", ") : `Missing or invalid: ${missingSubdirs.join(", ")}`
   });
-  const gitignorePath = path4.join(dir, ".gitignore");
+  const gitignorePath = path5.join(dir, ".gitignore");
   const gitignoreStat = safeLstat(gitignorePath);
   if (!gitignoreStat || !gitignoreStat.isFile()) {
     checks.push({
@@ -1439,7 +2350,7 @@ async function runDoctor(options = {}) {
     });
   } else {
     const lines = new Set(
-      fs3.readFileSync(gitignorePath, "utf8").split(/\r?\n/).map((l) => l.trim())
+      fs4.readFileSync(gitignorePath, "utf8").split(/\r?\n/).map((l) => l.trim())
     );
     const missingRules = REQUIRED_GITIGNORE_RULES.filter(
       (rule) => !lines.has(rule)
@@ -1451,7 +2362,7 @@ async function runDoctor(options = {}) {
       detail: missingRules.length === 0 ? "Ignores .vault/, .env, and .env.*" : `Missing rules in .gitignore: ${missingRules.join(", ")}`
     });
   }
-  const vaultDir = path4.join(dir, ".vault");
+  const vaultDir = path5.join(dir, ".vault");
   const vaultDirStat = safeLstat(vaultDir);
   if (!vaultDirStat) {
     checks.push({
@@ -1484,7 +2395,7 @@ async function runDoctor(options = {}) {
       detail: ok ? "0700 (owner-only)" : `Insecure mode 0${mode.toString(8)} \u2014 run \`chmod 700 ${vaultDir}\``
     });
   }
-  const vaultEnv = path4.join(vaultDir, ".env");
+  const vaultEnv = path5.join(vaultDir, ".env");
   const vaultEnvStat = safeLstat(vaultEnv);
   if (!vaultEnvStat) {
     checks.push({
@@ -1518,7 +2429,7 @@ async function runDoctor(options = {}) {
     });
   }
   let stackData;
-  const stackPath = path4.join(dir, "stack.json");
+  const stackPath = path5.join(dir, "stack.json");
   const stackStat = safeLstat(stackPath);
   if (!stackStat || !stackStat.isFile()) {
     checks.push({
@@ -1529,7 +2440,7 @@ async function runDoctor(options = {}) {
     });
   } else {
     try {
-      const parsed = JSON.parse(fs3.readFileSync(stackPath, "utf8"));
+      const parsed = JSON.parse(fs4.readFileSync(stackPath, "utf8"));
       const validShape = parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) && typeof parsed.schemaVersion === "number" && typeof parsed.components === "object" && parsed.components !== null && !Array.isArray(parsed.components);
       if (validShape) {
         stackData = parsed;
@@ -1550,9 +2461,9 @@ async function runDoctor(options = {}) {
     }
   }
   const missingConfigs = ["targets.yaml", "preferences.yaml"].filter((file) => {
-    const p = path4.join(dir, file);
+    const p = path5.join(dir, file);
     const stat = safeLstat(p);
-    return !stat || !stat.isFile() || fs3.readFileSync(p, "utf8").trim().length === 0;
+    return !stat || !stat.isFile() || fs4.readFileSync(p, "utf8").trim().length === 0;
   });
   checks.push({
     id: "config-yaml",
@@ -1616,15 +2527,589 @@ function formatDoctorTable(result) {
   return lines.join("\n");
 }
 
+// src/push.ts
+import { execFileSync as execFileSync2 } from "node:child_process";
+import fs5 from "node:fs";
+import path6 from "node:path";
+var PushValidationError = class extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "PushValidationError";
+  }
+};
+var DEFAULT_REMOTE_DIR = "~/ownsetup";
+var PUSH_RSYNC_EXCLUDES = [
+  ".[vV][aA][uU][lL][tT]",
+  ".[vV][aA][uU][lL][tT]/",
+  ".[vV][aA][uU][lL][tT]/**",
+  ".[eE][nN][vV]",
+  ".[eE][nN][vV]/",
+  ".[eE][nN][vV].*",
+  ".[eE][nN][vV].*/",
+  "*.[kK][eE][yY]",
+  "*.[pP][eE][mM]",
+  "node_modules",
+  "node_modules/",
+  ".cache",
+  ".cache/",
+  "tmp",
+  "tmp/",
+  ".tmp",
+  ".tmp/",
+  "__pycache__",
+  "__pycache__/",
+  ".pytest_cache",
+  ".pytest_cache/",
+  "*.[lL][oO][gG]",
+  "*.[tT][mM][pP]",
+  "*.[tT][eE][mM][pP]",
+  "*.[bB][aA][kK]",
+  "*.[sS][wW][pP]",
+  "*.[sS][wW][oO]",
+  "*.db-journal",
+  "*.db-wal",
+  "*.db-shm",
+  ".ownsetup-*.tmp.*",
+  ".DS_Store",
+  "Thumbs.db"
+];
+var USER_PATTERN = /^[a-z_][a-z0-9._-]{0,31}$/i;
+var HOSTNAME_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/i;
+var IPV4_CANDIDATE_PATTERN = /^[0-9.]+$/;
+var REMOTE_DIR_PATTERN = /^(?:~\/(?:[A-Za-z0-9._-]+\/)*[A-Za-z0-9._-]+|\/(?:[A-Za-z0-9._-]+\/)*[A-Za-z0-9._-]+)$/;
+function isValidIpv4(host) {
+  const parts = host.split(".");
+  if (parts.length !== 4) return false;
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return false;
+    if (part.length > 1 && part.startsWith("0")) return false;
+    const num = Number(part);
+    if (num < 0 || num > 255) return false;
+  }
+  return true;
+}
+function validatePushTarget(rawTarget) {
+  if (typeof rawTarget !== "string") {
+    throw new PushValidationError("Push --target must be a <user@host> string");
+  }
+  const target = rawTarget.trim();
+  if (target.length === 0 || target.length > 255) {
+    throw new PushValidationError(
+      "Invalid --target: must be a non-empty <user@host> (max 255 chars)"
+    );
+  }
+  if (target.startsWith("-")) {
+    throw new PushValidationError(
+      `Invalid --target "${target}": leading "-" is forbidden (option injection blocked)`
+    );
+  }
+  if (/[\s"'`$;|&<>()\\/:*?[\]~!\0\r\n]/.test(target)) {
+    throw new PushValidationError(
+      `Invalid --target "${target}": contains forbidden characters`
+    );
+  }
+  const parts = target.split("@");
+  if (parts.length !== 2) {
+    throw new PushValidationError(
+      `Invalid --target "${target}": expected exact format <user@host>`
+    );
+  }
+  const [user, host] = parts;
+  if (!USER_PATTERN.test(user)) {
+    throw new PushValidationError(
+      `Invalid username in --target "${target}": must match POSIX username rules`
+    );
+  }
+  if (host.startsWith("-") || host.length === 0 || host.length > 253) {
+    throw new PushValidationError(
+      `Invalid hostname in --target "${target}"`
+    );
+  }
+  const validHost = IPV4_CANDIDATE_PATTERN.test(host) ? isValidIpv4(host) : HOSTNAME_PATTERN.test(host);
+  if (!validHost) {
+    throw new PushValidationError(
+      `Invalid hostname or IPv4 address in --target "${target}"`
+    );
+  }
+  return { target: `${user}@${host}`, user, host };
+}
+function validateRemoteDir(rawRemoteDir) {
+  if (typeof rawRemoteDir !== "string") {
+    throw new PushValidationError("Invalid --remote-dir: must be a string path");
+  }
+  const trimmed = rawRemoteDir.trim().replace(/\/+$/, "");
+  if (!trimmed || trimmed.length > 255) {
+    throw new PushValidationError(
+      "Invalid --remote-dir: must be a non-empty path (e.g. ~/ownsetup)"
+    );
+  }
+  if (trimmed.startsWith("-")) {
+    throw new PushValidationError(
+      `Invalid --remote-dir "${trimmed}": leading "-" is forbidden`
+    );
+  }
+  if (!REMOTE_DIR_PATTERN.test(trimmed)) {
+    throw new PushValidationError(
+      `Invalid --remote-dir "${trimmed}": must start with ~/ or / and use only safe path characters [A-Za-z0-9._/-]`
+    );
+  }
+  const segments = trimmed.split("/").filter(Boolean);
+  if (segments.some((seg) => seg === ".." || seg === ".")) {
+    throw new PushValidationError(
+      `Invalid --remote-dir "${trimmed}": path traversal segments are forbidden`
+    );
+  }
+  return trimmed;
+}
+function formatShellArg(arg) {
+  if (/^[A-Za-z0-9._/@:~+-]+$/.test(arg)) {
+    return arg;
+  }
+  return `'${arg.replace(/'/g, "'\\''")}'`;
+}
+function formatCommand(bin, args) {
+  return [bin, ...args.map(formatShellArg)].join(" ");
+}
+function buildRemoteDoctorCommand(remoteDir) {
+  const remoteExpr = remoteDir.startsWith("~/") ? `"$HOME/${remoteDir.slice(2)}"` : `"${remoteDir}"`;
+  const inner = `if [ -x ${remoteExpr}/bin/ownsetup-helper ]; then ${remoteExpr}/bin/ownsetup-helper doctor --dir ${remoteExpr}; else ownsetup-helper doctor --dir ${remoteExpr}; fi`;
+  return `sh -c '${inner}'`;
+}
+function preflightScanLocalSecrets(localDir) {
+  let rootStat;
+  try {
+    rootStat = fs5.lstatSync(localDir);
+  } catch {
+    return [];
+  }
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    return [];
+  }
+  const detectedSecrets = [];
+  const walk = (currentDir, relPrefix) => {
+    let entries;
+    try {
+      entries = fs5.readdirSync(currentDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const fullPath = path6.join(currentDir, entry.name);
+      const relPosix = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      let st;
+      try {
+        st = fs5.lstatSync(fullPath);
+      } catch {
+        continue;
+      }
+      if (st.isSymbolicLink()) {
+        continue;
+      }
+      if (isSecretPath(relPosix).isSecret) {
+        detectedSecrets.push(st.isDirectory() ? `${relPosix}/` : relPosix);
+        continue;
+      }
+      if (st.isDirectory()) {
+        if (entry.name === "node_modules") continue;
+        walk(fullPath, relPosix);
+      }
+    }
+  };
+  walk(localDir, "");
+  return detectedSecrets;
+}
+function buildPushPlan(options) {
+  if (options.dryRun === true && options.execute === true) {
+    throw new PushValidationError(
+      "Cannot specify both --dry-run and --execute for `ownsetup-helper push`"
+    );
+  }
+  const { target } = validatePushTarget(options.target);
+  const remoteDir = validateRemoteDir(options.remoteDir ?? DEFAULT_REMOTE_DIR);
+  const localDir = resolveOwnSetupDir(options.dir);
+  const detectedSecretPaths = preflightScanLocalSecrets(localDir);
+  const excludes = [...PUSH_RSYNC_EXCLUDES];
+  for (const secretRel of detectedSecretPaths) {
+    const cleanRel = secretRel.replace(/\/$/, "");
+    const anchored = `/${cleanRel}`;
+    if (!excludes.includes(anchored) && /[*?[\]]/.test(cleanRel)) {
+      excludes.push(anchored);
+    }
+  }
+  const rsyncArgs = [
+    "-rptz",
+    "--no-links",
+    "--no-devices",
+    "--no-specials",
+    ...excludes.flatMap((pattern) => ["--exclude", pattern]),
+    "--",
+    `${localDir}/`,
+    `${target}:${remoteDir}/`
+  ];
+  const remoteDoctorScript = buildRemoteDoctorCommand(remoteDir);
+  const sshArgs = ["--", target, remoteDoctorScript];
+  const dryRun = options.execute !== true;
+  return {
+    localDir,
+    target,
+    remoteDir,
+    dryRun,
+    executed: false,
+    excludes,
+    detectedSecretPaths,
+    commands: {
+      rsync: {
+        bin: "rsync",
+        args: rsyncArgs,
+        display: formatCommand("rsync", rsyncArgs)
+      },
+      remoteDoctor: {
+        bin: "ssh",
+        args: sshArgs,
+        display: formatCommand("ssh", sshArgs)
+      }
+    }
+  };
+}
+function runPush(options) {
+  const plan = buildPushPlan(options);
+  if (plan.dryRun) {
+    return plan;
+  }
+  let localStat;
+  try {
+    localStat = fs5.lstatSync(plan.localDir);
+  } catch {
+    throw new PushValidationError(
+      `Local OwnSetup directory does not exist: ${plan.localDir} (run \`ownsetup-helper init\` first)`
+    );
+  }
+  if (localStat.isSymbolicLink() || !localStat.isDirectory()) {
+    throw new PushValidationError(
+      `Local OwnSetup directory must be a real directory: ${plan.localDir}`
+    );
+  }
+  const rsyncOut = execFileSync2(plan.commands.rsync.bin, plan.commands.rsync.args, {
+    encoding: "utf8",
+    stdio: ["inherit", "pipe", "pipe"]
+  });
+  const doctorOut = execFileSync2(
+    plan.commands.remoteDoctor.bin,
+    plan.commands.remoteDoctor.args,
+    {
+      encoding: "utf8",
+      stdio: ["inherit", "pipe", "pipe"]
+    }
+  );
+  return {
+    ...plan,
+    executed: true,
+    output: {
+      rsync: rsyncOut,
+      remoteDoctor: doctorOut
+    }
+  };
+}
+function formatPushSummary(result) {
+  const lines = [
+    result.dryRun ? `OwnSetup VPS Push (DRY RUN) \u2014 ${result.localDir} \u2192 ${result.target}:${result.remoteDir}` : `OwnSetup VPS Push \u2014 ${result.localDir} \u2192 ${result.target}:${result.remoteDir}`,
+    "\u2500".repeat(72),
+    `Secret safety: .vault/, .env, .env.*, *.key, *.pem (case-insensitive) & symlinks/devices are STRICTLY EXCLUDED (${result.detectedSecretPaths.length} local secret path(s) shielded).`,
+    "",
+    "1. Sync portable files (rsync):",
+    `   ${result.commands.rsync.display}`,
+    "",
+    "2. Verify remote workspace health (ssh):",
+    `   ${result.commands.remoteDoctor.display}`,
+    "\u2500".repeat(72)
+  ];
+  if (result.dryRun) {
+    lines.push(
+      "Dry-run only (no files were transferred). Pass `--execute` to run the sync."
+    );
+    lines.push(
+      "After syncing, populate secrets directly on the VPS using `ownsetup-helper vault`."
+    );
+  } else {
+    lines.push("Push complete.");
+    if (result.output?.remoteDoctor.trim()) {
+      lines.push("");
+      lines.push(result.output.remoteDoctor.trim());
+    }
+  }
+  return lines.join("\n");
+}
+
+// src/status.ts
+import fs6 from "node:fs";
+import path7 from "node:path";
+function safeLstat2(targetPath) {
+  try {
+    return fs6.lstatSync(targetPath);
+  } catch {
+    return null;
+  }
+}
+function isRegularFile(targetPath) {
+  const stat = safeLstat2(targetPath);
+  return stat !== null && !stat.isSymbolicLink() && stat.isFile();
+}
+function isRealDir(targetPath) {
+  const stat = safeLstat2(targetPath);
+  return stat !== null && !stat.isSymbolicLink() && stat.isDirectory();
+}
+function toStringArray(value) {
+  if (!Array.isArray(value)) return [];
+  return value.filter((item) => typeof item === "string" && item.trim().length > 0).map((item) => item.trim());
+}
+function formatOctalMode(mode) {
+  return `0${(mode & 511).toString(8).padStart(3, "0")}`;
+}
+function inspectVaultPermissions(dir) {
+  const vaultDir = path7.join(dir, ".vault");
+  const vaultEnv = path7.join(vaultDir, ".env");
+  const dirStat = safeLstat2(vaultDir);
+  const envStat = safeLstat2(vaultEnv);
+  const issues = [];
+  let dirExists = false;
+  let dirMode = null;
+  let dirOk = false;
+  if (!dirStat) {
+    issues.push("Missing .vault/ directory");
+  } else if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    issues.push(".vault/ must be a real directory (symlinks are rejected)");
+  } else {
+    dirExists = true;
+    if (process.platform === "win32") {
+      dirMode = "windows-acl";
+      dirOk = true;
+    } else {
+      const mode = dirStat.mode & 511;
+      dirMode = formatOctalMode(mode);
+      if (mode === 448) {
+        dirOk = true;
+      } else {
+        issues.push(`.vault/ has insecure mode ${dirMode} (expected 0700)`);
+      }
+    }
+  }
+  let envExists = false;
+  let envMode = null;
+  let envOk = false;
+  if (!envStat) {
+    issues.push("Missing .vault/.env file");
+  } else if (envStat.isSymbolicLink() || !envStat.isFile()) {
+    issues.push(".vault/.env must be a regular file (symlinks are rejected)");
+  } else {
+    envExists = true;
+    if (process.platform === "win32") {
+      envMode = "windows-acl";
+      envOk = true;
+    } else {
+      const mode = envStat.mode & 511;
+      envMode = formatOctalMode(mode);
+      if (mode === 384) {
+        envOk = true;
+      } else {
+        issues.push(`.vault/.env has insecure mode ${envMode} (expected 0600)`);
+      }
+    }
+  }
+  return {
+    ok: dirOk && envOk,
+    dirExists,
+    envExists,
+    dirMode,
+    envMode,
+    issues
+  };
+}
+function listWorkflowScripts(dir) {
+  const wfDir = path7.join(dir, "workflows");
+  if (!isRealDir(wfDir)) return [];
+  const scripts = [];
+  for (const entry of fs6.readdirSync(wfDir, { withFileTypes: true })) {
+    if (entry.name.startsWith(".") || entry.name === "_lib" || entry.name === "checkpoints") {
+      continue;
+    }
+    if (!entry.isSymbolicLink() && entry.isFile() && /\.(mjs|js|ts|py|sh)$/i.test(entry.name)) {
+      scripts.push(entry.name);
+    }
+  }
+  scripts.sort((a, b) => a.localeCompare(b));
+  return scripts;
+}
+function countCheckpoints(dir) {
+  const cpDir = path7.join(dir, "workflows", "checkpoints");
+  if (!isRealDir(cpDir)) return 0;
+  let count = 0;
+  for (const entry of fs6.readdirSync(cpDir, { withFileTypes: true })) {
+    if (!entry.isSymbolicLink() && entry.isFile() && entry.name.endsWith(".json")) {
+      count++;
+    }
+  }
+  return count;
+}
+function runStatus(options = {}) {
+  const dir = resolveOwnSetupDir(options.dir);
+  const initialized = isRealDir(dir);
+  const stackPath = path7.join(dir, "stack.json");
+  const stackExists = initialized && isRegularFile(stackPath);
+  let stackValid = false;
+  let schemaVersion = null;
+  let compute = null;
+  let outcomes = [];
+  let oss = [];
+  let apis = [];
+  let harnesses = [];
+  let requiredEnvVars = [];
+  let updatedAt = null;
+  if (stackExists) {
+    try {
+      const parsed = JSON.parse(fs6.readFileSync(stackPath, "utf8"));
+      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const components = parsed.components !== null && typeof parsed.components === "object" && !Array.isArray(parsed.components) ? parsed.components : null;
+        stackValid = typeof parsed.schemaVersion === "number" && components !== null;
+        schemaVersion = typeof parsed.schemaVersion === "number" ? parsed.schemaVersion : null;
+        compute = typeof parsed.compute === "string" ? parsed.compute : null;
+        outcomes = toStringArray(parsed.outcomes);
+        oss = components ? toStringArray(components.oss) : [];
+        apis = components ? toStringArray(components.apis) : [];
+        harnesses = toStringArray(parsed.harnesses);
+        requiredEnvVars = toStringArray(parsed.requiredEnvVars);
+        updatedAt = typeof parsed.updatedAt === "string" ? parsed.updatedAt : null;
+      }
+    } catch {
+      stackValid = false;
+    }
+  }
+  const rootStat = safeLstat2(dir);
+  const permissions = initialized ? inspectVaultPermissions(dir) : {
+    ok: false,
+    dirExists: false,
+    envExists: false,
+    dirMode: null,
+    envMode: null,
+    issues: [
+      rootStat?.isSymbolicLink() ? "OwnSetup root directory must be a real directory (symlinks are rejected)" : "OwnSetup directory is not initialized"
+    ]
+  };
+  let keyNames = [];
+  let missingRequiredKeys = [];
+  if (initialized && permissions.dirExists && permissions.envExists) {
+    const allStatus = getVaultStatus(dir, []);
+    keyNames = Object.keys(allStatus).filter((k) => Object.hasOwn(allStatus, k) && allStatus[k] === "configured").sort();
+    if (requiredEnvVars.length > 0) {
+      const reqStatus = getVaultStatus(dir, requiredEnvVars);
+      missingRequiredKeys = requiredEnvVars.filter(
+        (k) => !Object.hasOwn(reqStatus, k) || reqStatus[k] !== "configured"
+      );
+    }
+  } else {
+    missingRequiredKeys = [...requiredEnvVars];
+  }
+  const dashboardExists = initialized && isRegularFile(path7.join(dir, "dashboard", "server.mjs"));
+  const checkpointHelperExists = initialized && isRegularFile(path7.join(dir, "workflows", "_lib", "checkpoint.mjs"));
+  const workflowsDirExists = initialized && isRealDir(path7.join(dir, "workflows"));
+  const workflowScripts = initialized ? listWorkflowScripts(dir) : [];
+  const checkpointCount = initialized ? countCheckpoints(dir) : 0;
+  return {
+    dir,
+    initialized,
+    stack: {
+      exists: stackExists,
+      valid: stackValid,
+      schemaVersion,
+      compute,
+      outcomes,
+      tools: {
+        oss,
+        apis,
+        harnesses
+      },
+      requiredEnvVars,
+      updatedAt
+    },
+    vault: {
+      keyCount: keyNames.length,
+      keyNames,
+      missingRequiredKeys,
+      permissions
+    },
+    starter: {
+      dashboardExists,
+      checkpointHelperExists,
+      workflowsDirExists,
+      workflowScripts,
+      checkpointCount
+    },
+    configs: {
+      gitignore: initialized && isRegularFile(path7.join(dir, ".gitignore")),
+      targetsYaml: initialized && isRegularFile(path7.join(dir, "targets.yaml")),
+      preferencesYaml: initialized && isRegularFile(path7.join(dir, "preferences.yaml"))
+    }
+  };
+}
+function formatStatusSummary(result) {
+  const lines = [
+    `OwnSetup Status \u2014 ${result.dir}`,
+    "\u2500".repeat(72)
+  ];
+  if (!result.initialized) {
+    lines.push("Initialized:   no (run `ownsetup-helper init` to scaffold this directory)");
+    lines.push("\u2500".repeat(72));
+    return lines.join("\n");
+  }
+  const computeLabel = result.stack.compute ?? "unknown";
+  lines.push(
+    `Initialized:   yes (compute: ${computeLabel}${result.stack.valid ? "" : ", stack.json invalid/missing"})`
+  );
+  lines.push(
+    `Outcomes:      ${result.stack.outcomes.length > 0 ? result.stack.outcomes.join(", ") : "none"}`
+  );
+  lines.push(
+    `Tools (OSS):   ${result.stack.tools.oss.length > 0 ? result.stack.tools.oss.join(", ") : "none"}`
+  );
+  lines.push(
+    `Tools (APIs):  ${result.stack.tools.apis.length > 0 ? result.stack.tools.apis.join(", ") : "none"}`
+  );
+  lines.push(
+    `Harnesses:     ${result.stack.tools.harnesses.length > 0 ? result.stack.tools.harnesses.join(", ") : "none"}`
+  );
+  const keyList = result.vault.keyNames.length > 0 ? ` [${result.vault.keyNames.join(", ")}]` : "";
+  lines.push(`Vault keys:    ${result.vault.keyCount} configured${keyList}`);
+  if (result.vault.missingRequiredKeys.length > 0) {
+    lines.push(`Missing keys:  ${result.vault.missingRequiredKeys.join(", ")}`);
+  }
+  const perms = result.vault.permissions;
+  const permsText = perms.ok ? `OK (.vault ${perms.dirMode ?? "ok"}, .vault/.env ${perms.envMode ?? "ok"})` : `WARN (${perms.issues.join("; ")})`;
+  lines.push(`Vault perms:   ${permsText}`);
+  lines.push(
+    `Dashboard:     ${result.starter.dashboardExists ? "present (dashboard/server.mjs)" : "missing"}`
+  );
+  const wfParts = [
+    result.starter.checkpointHelperExists ? "checkpoint helper present" : "checkpoint helper missing",
+    `${result.starter.workflowScripts.length} workflow(s)${result.starter.workflowScripts.length > 0 ? ` [${result.starter.workflowScripts.join(", ")}]` : ""}`,
+    `${result.starter.checkpointCount} checkpoint(s)`
+  ];
+  lines.push(`Workflows:     ${wfParts.join("; ")}`);
+  lines.push("\u2500".repeat(72));
+  return lines.join("\n");
+}
+
 // src/cli.ts
 function printHelp() {
   process.stdout.write(`ownsetup-helper v${HELPER_VERSION}
-Tiny, auditable local setup, zero-leak vault, and doctor CLI for OwnSetup.
+Tiny, auditable local setup, zero-leak vault, status, backup/restore, VPS push, and doctor CLI for OwnSetup.
 
 Usage:
   ownsetup-helper init [--dir <path>] [--json]
+  ownsetup-helper status [--dir <path>] [--json]
   ownsetup-helper vault [--dir <path>] --need KEY1,KEY2 [--port ${DEFAULT_VAULT_PORT}] [--status-only]
   ownsetup-helper doctor [--dir <path>] [--need KEY1,KEY2] [--check-url <url>] [--json]
+  ownsetup-helper backup [--dir <path>] [--out <path>] [--dry-run] [--json]
+  ownsetup-helper restore <archive> [--target <dir>] [--dry-run] [--json]
+  ownsetup-helper push --target <user@host> [--dir <path>] [--remote-dir ${DEFAULT_REMOTE_DIR}] [--dry-run] [--execute] [--json]
 
 Options:
   --dir <path>         Override default ~/ownsetup (or $OWNSETUP_HOME) directory
@@ -1632,6 +3117,11 @@ Options:
   --port <port>        Localhost port for vault UI (default: ${DEFAULT_VAULT_PORT}, binds 127.0.0.1 only)
   --status-only        Print JSON key presence ONLY (never secret values) and exit
   --check-url <url>    Optional HTTP endpoint to probe during doctor (repeatable)
+  --out <path>         Output .tar.gz path for backup (writes <out>.sha256 sidecar)
+  --target <val>       Target directory for restore, or <user@host> for push
+  --remote-dir <path>  Remote directory on VPS for push (default: ${DEFAULT_REMOTE_DIR})
+  --dry-run            Preview planned backup, restore, or push without making changes
+  --execute            Execute rsync + remote doctor for push (defaults to dry-run)
   --json               Emit machine-readable JSON output
   -h, --help           Show this help message
   -v, --version        Show version
@@ -1652,6 +3142,13 @@ function parsePortValue(raw) {
   }
   return parsed;
 }
+function requireValue(args, index, flagName) {
+  const next = args[index];
+  if (next === void 0) {
+    throw new Error(`Missing value for ${flagName}`);
+  }
+  return next;
+}
 function parseFlags(args) {
   let dir;
   const need = [];
@@ -1659,23 +3156,33 @@ function parseFlags(args) {
   let statusOnly = false;
   let json = false;
   const checkEndpoints = [];
+  let out;
+  let target;
+  let remoteDir;
+  let dryRun = false;
+  let execute = false;
+  let help = false;
+  const positionals = [];
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
-    if (arg === "--dir" && args[i + 1]) {
-      dir = args[++i];
+    if (arg === "--") {
+      positionals.push(...args.slice(i + 1));
+      break;
+    } else if (arg === "-h" || arg === "--help") {
+      help = true;
+    } else if (arg === "--dir") {
+      dir = requireValue(args, ++i, "--dir");
     } else if (arg.startsWith("--dir=")) {
       dir = arg.slice("--dir=".length);
-    } else if (arg === "--need" && args[i + 1]) {
-      need.push(...args[++i].split(",").map((s) => s.trim()).filter(Boolean));
+    } else if (arg === "--need") {
+      const val = requireValue(args, ++i, "--need");
+      need.push(...val.split(",").map((s) => s.trim()).filter(Boolean));
     } else if (arg.startsWith("--need=")) {
       need.push(
         ...arg.slice("--need=".length).split(",").map((s) => s.trim()).filter(Boolean)
       );
     } else if (arg === "--port") {
-      const next = args[++i];
-      if (next === void 0) {
-        throw new Error("Missing value for --port");
-      }
+      const next = requireValue(args, ++i, "--port");
       port = parsePortValue(next);
     } else if (arg.startsWith("--port=")) {
       port = parsePortValue(arg.slice("--port=".length));
@@ -1683,13 +3190,47 @@ function parseFlags(args) {
       statusOnly = true;
     } else if (arg === "--json") {
       json = true;
-    } else if (arg === "--check-url" && args[i + 1]) {
-      checkEndpoints.push(args[++i]);
+    } else if (arg === "--check-url") {
+      checkEndpoints.push(requireValue(args, ++i, "--check-url"));
     } else if (arg.startsWith("--check-url=")) {
       checkEndpoints.push(arg.slice("--check-url=".length));
+    } else if (arg === "--out") {
+      out = requireValue(args, ++i, "--out");
+    } else if (arg.startsWith("--out=")) {
+      out = arg.slice("--out=".length);
+    } else if (arg === "--target") {
+      target = requireValue(args, ++i, "--target");
+    } else if (arg.startsWith("--target=")) {
+      target = arg.slice("--target=".length);
+    } else if (arg === "--remote-dir") {
+      remoteDir = requireValue(args, ++i, "--remote-dir");
+    } else if (arg.startsWith("--remote-dir=")) {
+      remoteDir = arg.slice("--remote-dir=".length);
+    } else if (arg === "--dry-run") {
+      dryRun = true;
+    } else if (arg === "--execute") {
+      execute = true;
+    } else if (arg.startsWith("-")) {
+      throw new Error(`Unknown option: ${arg}`);
+    } else {
+      positionals.push(arg);
     }
   }
-  return { dir, need, port, statusOnly, json, checkEndpoints };
+  return {
+    dir,
+    need,
+    port,
+    statusOnly,
+    json,
+    checkEndpoints,
+    out,
+    target,
+    remoteDir,
+    dryRun,
+    execute,
+    help,
+    positionals
+  };
 }
 async function main() {
   const [, , command, ...rest] = process.argv;
@@ -1703,6 +3244,10 @@ async function main() {
     process.exit(0);
   }
   const flags = parseFlags(rest);
+  if (flags.help) {
+    printHelp();
+    process.exit(0);
+  }
   if (command === "init") {
     const result = runInit({ dir: flags.dir });
     if (flags.json) {
@@ -1718,6 +3263,15 @@ async function main() {
         process.stdout.write(`  Preserved: ${result.preserved.join(", ")}
 `);
       }
+    }
+    process.exit(0);
+  }
+  if (command === "status") {
+    const result = runStatus({ dir: flags.dir });
+    if (flags.json) {
+      process.stdout.write(JSON.stringify(result, null, 2) + "\n");
+    } else {
+      process.stdout.write(formatStatusSummary(result) + "\n");
     }
     process.exit(0);
   }
@@ -1765,6 +3319,60 @@ async function main() {
       process.stdout.write(formatDoctorTable(result) + "\n");
     }
     process.exit(result.healthy ? 0 : 1);
+  }
+  if (command === "backup") {
+    const result = runBackup({
+      dir: flags.dir,
+      out: flags.out,
+      dryRun: flags.dryRun
+    });
+    if (flags.json) {
+      process.stdout.write(JSON.stringify(result, null, 2) + "\n");
+    } else {
+      process.stdout.write(formatBackupSummary(result) + "\n");
+    }
+    process.exit(0);
+  }
+  if (command === "restore") {
+    const archive = flags.positionals[0];
+    if (!archive) {
+      process.stderr.write(
+        "Error: `ownsetup-helper restore` requires <archive> path\n"
+      );
+      process.exit(1);
+    }
+    const result = runRestore({
+      archive,
+      target: flags.target ?? flags.dir,
+      dryRun: flags.dryRun
+    });
+    if (flags.json) {
+      process.stdout.write(JSON.stringify(result, null, 2) + "\n");
+    } else {
+      process.stdout.write(formatRestoreSummary(result) + "\n");
+    }
+    process.exit(0);
+  }
+  if (command === "push") {
+    if (!flags.target) {
+      process.stderr.write(
+        "Error: `ownsetup-helper push` requires --target <user@host>\n"
+      );
+      process.exit(1);
+    }
+    const result = runPush({
+      dir: flags.dir,
+      target: flags.target,
+      remoteDir: flags.remoteDir,
+      dryRun: flags.dryRun,
+      execute: flags.execute
+    });
+    if (flags.json) {
+      process.stdout.write(JSON.stringify(result, null, 2) + "\n");
+    } else {
+      process.stdout.write(formatPushSummary(result) + "\n");
+    }
+    process.exit(0);
   }
   process.stderr.write(`Unknown command: ${command}
 Run \`ownsetup-helper --help\` for usage.
